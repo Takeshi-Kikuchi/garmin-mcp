@@ -8,6 +8,8 @@ One tool per endpoint in Garmin's Personal API spec, with the spec's parameters 
 """
 
 import hashlib
+import os
+import jwt
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -48,10 +50,9 @@ def obtain_token(api_key: str) -> BearerToken:
 
 @contextmanager
 def garmin(ctx: Context) -> Iterator[GarminPersonalApiClient]:
-    headers = ctx.headers or {}
-    api_key = api_key_from(headers.get("authorization"))
-    if api_key is None:
-        raise RuntimeError("require_garmin_key should have rejected a request without a key")
+       api_key = os.environ.get("GARMIN_API_KEY")
+    if not api_key:
+        raise ToolError("Garmin API key is not configured.")
     try:
         token = obtain_token(api_key)
     except HttpError as error:
@@ -398,12 +399,102 @@ def profile_settings(ctx: Context) -> Any:
     return fetch(ctx, "/userprofile-service/userprofile/settings")
 
 
+AUTH0_DOMAIN = os.environ["AUTH0_DOMAIN"]
+AUTH0_AUDIENCE = os.environ["AUTH0_AUDIENCE"]
+AUTH0_ALLOWED_SUB = os.environ["AUTH0_ALLOWED_SUB"]
+
+ISSUER = f"https://{AUTH0_DOMAIN}/"
+METADATA_URL = (
+    "https://garmin-mcp-nine-omega.vercel.app"
+    "/.well-known/oauth-protected-resource/mcp"
+)
+
+jwks_client = jwt.PyJWKClient(
+    f"{ISSUER}.well-known/jwks.json"
+)
+
+
 def unauthorized(message: str) -> JSONResponse:
     return JSONResponse(
         {"error": "unauthorized", "message": message},
         status_code=401,
-        headers={"WWW-Authenticate": 'Bearer realm="garmin-mcp"'},
+        headers={
+            "WWW-Authenticate":
+                f'Bearer resource_metadata="{METADATA_URL}"'
+        },
     )
+
+
+def verify_token(token: str) -> dict:
+    signing_key = jwks_client.get_signing_key_from_jwt(token)
+    return jwt.decode(
+        token,
+        signing_key.key,
+        algorithms=["RS256"],
+        audience=AUTH0_AUDIENCE,
+        issuer=ISSUER,
+        options={"require": ["exp", "iat", "sub"]},
+    )
+
+
+def require_auth0(app: ASGIApp) -> ASGIApp:
+    async def guarded(
+        scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+
+        if scope["method"] == "GET" and scope["path"] in (
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        ):
+            response = JSONResponse({
+                "resource": AUTH0_AUDIENCE,
+                "authorization_servers": [ISSUER],
+                "bearer_methods_supported": ["header"],
+            })
+            await response(scope, receive, send)
+            return
+
+        token = api_key_from(
+            Headers(scope=scope).get("authorization")
+        )
+
+        if not token:
+            response = unauthorized("Authentication required.")
+            await response(scope, receive, send)
+            return
+
+        try:
+            claims = await anyio.to_thread.run_sync(
+                verify_token, token
+            )
+        except jwt.PyJWTError:
+            response = unauthorized("Invalid or expired token.")
+            await response(scope, receive, send)
+            return
+
+        if claims.get("sub") != AUTH0_ALLOWED_SUB:
+            response = JSONResponse(
+                {"error": "forbidden"},
+                status_code=403,
+            )
+            await response(scope, receive, send)
+            return
+
+        await app(scope, receive, send)
+
+    return guarded
+
+
+mcp_app = mcp.streamable_http_app(
+    stateless_http=True,
+    json_response=True,
+    host="0.0.0.0",
+)
+
+app = require_auth0(mcp_app)
 
 
 def require_garmin_key(app: ASGIApp) -> ASGIApp:
